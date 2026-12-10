@@ -1,0 +1,11 @@
+{
+  "name": "claude-token-saver",
+  "owner": { "name": "Cospamos" },
+  "plugins": [
+    {
+      "name": "auto-effort",
+      "source": "./auto-effort",
+      "description": "Automatic effort, chat memory across /clear, cache warnings and plugin toggling"
+    }
+  ]
+}
