@@ -11,6 +11,11 @@
 - Context > 60%: read in small pieces.
 - Limit > 80%: warn, lower effort, fewer agents, never at the cost of correctness.
 
+## Answers
+- As short as the question allows: a yes/no question gets just "Yes" or "No".
+- No intros, recaps, tables or extra details unless asked; add only what is risky to omit (failure, unverified, destructive).
+- An "Answer level" line (`/brief`) overrides this.
+
 ## Vague tasks
 - Vague task (unclear what or where, e.g. "fix it") with nothing in chat or code to settle it: do not execute, say what is missing.
 - Minor ambiguity: ask short questions before starting.
@@ -23,6 +28,8 @@
 ## Plugins
 - Task needs a plugin you do not see: check `claude plugin list`, enable with `mcp__auto-effort__toggle_plugin`, no workarounds.
 - After the task, disable plugins not needed further; never disable auto-effort or built-ins.
+- Same for MCP connections incl. Chrome: `mcp__auto-effort__toggle_connection`.
+- Medium or larger task in a big project: delegate searching to a Haiku subagent, any main model.
 
 ## Project graph
 - Work in a code project without `graphify-out/`: build it with `graphify update <root>` (code only, no tokens), no asking.

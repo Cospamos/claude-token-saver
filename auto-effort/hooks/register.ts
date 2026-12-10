@@ -6,6 +6,8 @@ export const register: Register = on => {
   let reset: 'compact' | 'clear' | undefined
   let recall: string | undefined
   let toggled: string | undefined
+  let isReloadNeeded = false
+  let isCalibrated = false
   let warnedFor: number | undefined
 
   on('session.start', async ($, e, next) => {
@@ -54,6 +56,23 @@ export const register: Register = on => {
       },
       isDeferred: false,
     })
+    await $.tool.register({
+      name: 'toggle_connection',
+      description:
+        'Hide or restore the tools of an MCP connection (server part of mcp__<server>__<tool>, ' +
+        'e.g. "claude-in-chrome"). Hide what the work does not need, restore when it does.',
+      inputSchema: {
+        type: 'object',
+        properties: { server: { type: 'string' }, enable: { type: 'boolean' } },
+        required: ['server', 'enable'],
+      },
+      isDeferred: false,
+    })
+    await $.command.register({
+      name: 'calibrate',
+      description: 'Plugin and connection calibration: run now, or auto on / off',
+      argumentHint: '[on | off]',
+    })
     await $.command.register({
       name: 'cache-warn',
       description: 'Warn about an expired cache from this limit usage percent',
@@ -63,6 +82,11 @@ export const register: Register = on => {
       name: 'vague',
       description: 'Refusal of vague tasks: on or off',
       argumentHint: '<on | off>',
+    })
+    await $.command.register({
+      name: 'brief',
+      description: 'How detailed answers are: min, short or full',
+      argumentHint: '<min | short | full>',
     })
     return next(e)
   })
@@ -124,8 +148,10 @@ export const register: Register = on => {
     const action = enable ? 'enable' : 'disable'
     const run = await $.process.run(['claude', 'plugin', action, plugin])
     if (run.exitCode !== 0) return { deny: `${action} failed: ${run.stderr || run.stdout}` }
-    toggled = `${plugin} ${action}d`
-    $.ui.toast(toggled)
+    $.ui.toast(`${plugin} ${action}d`)
+    if (!enable) return { result: `${plugin} disabled, applies from the next session or reload.` }
+    toggled = `${plugin} enabled`
+    isReloadNeeded = true
     return { result: `${toggled}. Plugins reload after this turn.`, isEnd: true }
   })
 
@@ -148,6 +174,66 @@ export const register: Register = on => {
     return { text: `Refusal of vague tasks: ${now}.` }
   })
 
+  on('command.run', { command: 'brief' }, async ($, e) => {
+    const arg = e.args.trim()
+    if (arg && !['min', 'short', 'full'].includes(arg)) return { text: 'Usage: /brief <min | short | full>' }
+    if (arg) await $.store.set('brief', arg)
+    return { text: `Answer level: ${(await $.store.get('brief')) ?? 'short'}.` }
+  })
+
+  // Huge Bash output: keep it in a file, show the model head, error lines and tail
+  on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
+    const ran = await next(e)
+    if (ran.deny !== undefined) return ran
+    const record = ran.result as { stdout?: string; stderr?: string } | undefined
+    const full = ran.isError ? (ran.text ?? '') : [record?.stdout, record?.stderr].filter(Boolean).join('\n')
+    const lines = full.split('\n')
+    if (lines.length <= 200 && full.length <= 12000) return ran
+    const path = `/tmp/claude-cut-${await $.clock.now()}.log`
+    await $.fs.write(path, full)
+    const errors = lines.slice(30, -50).filter(l => /error|fail|exception|panic|traceback/i.test(l)).slice(0, 30)
+    const short = [
+      ...lines.slice(0, 30),
+      `[cut: ${lines.length} lines, full output in ${path}]`,
+      ...errors,
+      '[tail]',
+      ...lines.slice(-50),
+    ].map(l => l.slice(0, 300)).join('\n')
+    return ran.isError
+      ? { deny: short }
+      : { result: { ...(ran.result as object), stdout: short, stderr: '' } as typeof ran.result }
+  })
+
+  on('tool.list', async ($, e, next) => {
+    const listed = await next(e)
+    const hidden = ((await $.store.get('hidden')) as string[] | undefined) ?? []
+    if (listed.value === undefined) return listed
+    return { value: listed.value.filter(t => !hidden.some(h => t.name.startsWith(`mcp__${h}__`))) }
+  })
+
+  on('tool.run', { tool: 'mcp__auto-effort__toggle_connection' }, async ($, e) => {
+    const { server, enable } = e as unknown as { server: string; enable: boolean }
+    if (server === 'auto-effort') return { deny: 'auto-effort cannot be hidden' }
+    const hidden = ((await $.store.get('hidden')) as string[] | undefined) ?? []
+    const others = hidden.filter(h => h !== server)
+    await $.store.set('hidden', enable ? others : [...others, server])
+    $.ui.invalidate('tool.list')
+    if (!enable) return { result: `${server} hidden.` }
+    toggled = `${server} restored`
+    return { result: `${toggled}. The turn ends and you continue with its tools.`, isEnd: true }
+  })
+
+  on('command.run', { command: 'calibrate' }, async ($, e) => {
+    const arg = e.args.trim()
+    if (arg === 'on' || arg === 'off') {
+      await $.store.set('calibrate', arg)
+      return { text: `Auto calibration: ${arg}.` }
+    }
+    isCalibrated = false
+    await $.store.set('calibrateOnce', true)
+    return { text: 'Calibration will run with your next message.' }
+  })
+
   on('turn.step', async function* ($, e, next) {
     const isMain = e.agentId === undefined
     return yield* next(isMain && chosen ? { ...e, effort: chosen } : e)
@@ -160,8 +246,9 @@ export const register: Register = on => {
       toggled = undefined
       $.clock.after(100, () => {
         void (async () => {
-          await $.command.run({ command: 'reload-plugins' })
-          await $.prompt.submit({ text: `${what}, plugins reloaded. Tell the user in one line, then continue the task.` })
+          if (isReloadNeeded) await $.command.run({ command: 'reload-plugins' })
+          isReloadNeeded = false
+          await $.prompt.submit({ text: `${what}. Tell the user in one line, then continue the task.` })
         })()
       })
       return done
@@ -217,6 +304,21 @@ export const register: Register = on => {
     ].filter(Boolean)
     const added = parts.length ? [`Usage now: ${parts.join(', ')}.`] : []
     if ((await $.store.get('vague')) === 'off') added.push('Vague-task refusal is OFF: do not refuse vague tasks.')
+    const brief = await $.store.get('brief')
+    if (brief === 'min') added.push('Answer level: min. Bare answer only (yes/no, a value, one line).')
+    if (brief === 'full') added.push('Answer level: full. Explain in detail.')
+    const hidden = ((await $.store.get('hidden')) as string[] | undefined) ?? []
+    if (hidden.length) added.push(`Hidden connections (restore with toggle_connection): ${hidden.join(', ')}.`)
+    const isForced = (await $.store.get('calibrateOnce')) === true
+    if (isForced || (!isCalibrated && (await $.store.get('calibrate')) !== 'off')) {
+      isCalibrated = true
+      await $.store.set('calibrateOnce', false)
+      added.push(
+        'Calibrate before the task: from this request and folder, hide connections and disable plugins ' +
+          '(`claude plugin list`) that are clearly not needed, restore needed ones. ' +
+          'Then say only "Calibration done" in the user\'s language and do the task.',
+      )
+    }
     if (recall) {
       added.push(`Earlier in this chat, before it was cleared:\n${recall}`)
       recall = undefined
